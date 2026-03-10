@@ -6,8 +6,10 @@
 自动解析会员性能数据并生成Excel报表
 """
 
+import gzip
 import os
 import re
+import shutil
 import sys
 import glob
 import argparse
@@ -181,8 +183,8 @@ class RemoteLogCollector:
         self.password = password
         self.key_path = key_path
         
-    def collect_logs_from_host(self, host: str, log_dir: str, file_pattern: str, 
-                              local_dir: str, trade_date: str) -> List[str]:
+    def collect_logs_from_host(self, host: str, log_dir: str, file_pattern: str,
+                               local_dir: str, trade_date: Optional[str]) -> List[str]:
         """
         从远程主机收集日志文件
         
@@ -197,7 +199,6 @@ class RemoteLogCollector:
             下载的本地文件路径列表
         """
         local_files = []
-        
         try:
             print(f"正在连接主机 {host}...")
             
@@ -222,42 +223,57 @@ class RemoteLogCollector:
             print(f"  使用{auth_method}认证...")
             ssh.connect(**connect_kwargs)
             
-            # 构建远程文件路径
-            remote_file = file_pattern.replace('YYYYMMDD', trade_date)
-            remote_path = os.path.join(log_dir, remote_file)
-            
-            print(f"  检查远程文件: {remote_path}")
-            
-            # 检查文件是否存在
-            stdin, stdout, stderr = ssh.exec_command(f'[ -f "{remote_path}" ] && echo "EXISTS" || echo "NOT_FOUND"')
-            result = stdout.read().decode().strip()
-            
-            if result != "EXISTS":
-                print(f"警告: 远程文件不存在 {host}:{remote_path}")
-                ssh.close()
-                return local_files
-            
-            # 获取文件大小
-            stdin, stdout, stderr = ssh.exec_command(f'stat -c%s "{remote_path}"')
-            file_size = stdout.read().decode().strip()
-            print(f"  文件大小: {int(file_size) // 1024} KB")
-            
-            # 创建本地目录
-            os.makedirs(local_dir, exist_ok=True)
-            
-            # 下载文件
-            local_file = os.path.join(local_dir, f"{host}_{os.path.basename(remote_file)}")
-            
-            print(f"  下载到本地: {local_file}")
-            sftp = ssh.open_sftp()
-            sftp.get(remote_path, local_file)
-            sftp.close()
-            
-            local_files.append(local_file)
-            print(f"  下载完成")
+            # 生成待下载的远程路径列表
+            remote_paths: List[str] = []
+            if trade_date:
+                remote_file = file_pattern.replace('YYYYMMDD', trade_date)
+                remote_paths.append(os.path.join(log_dir, remote_file))
+            else:
+                # 使用通配符列出所有符合模式的文件
+                wildcard = file_pattern.replace('YYYYMMDD', '*')
+                list_cmd = f'ls -1 {os.path.join(log_dir, wildcard)}'
+                stdin, stdout, stderr = ssh.exec_command(list_cmd)
+                out = stdout.read().decode().strip()
+                if out:
+                    for line in out.splitlines():
+                        fname = os.path.basename(line.strip())
+                        if fname:
+                            remote_paths.append(os.path.join(log_dir, fname))
+
+            if not remote_paths:
+                print(f"警告: 没有在远程目录 {log_dir} 中找到匹配的文件")
+
+            for remote_path in remote_paths:
+                print(f"  检查远程文件: {remote_path}")
+                # 检查文件是否存在
+                stdin, stdout, stderr = ssh.exec_command(f'[ -f "{remote_path}" ] && echo "EXISTS" || echo "NOT_FOUND"')
+                result = stdout.read().decode().strip()
+                
+                if result != "EXISTS":
+                    print(f"警告: 远程文件不存在 {host}:{remote_path}")
+                    ssh.close()
+                    return local_files
+                
+                # 获取文件大小
+                stdin, stdout, stderr = ssh.exec_command(f'stat -c%s "{remote_path}"')
+                file_size = stdout.read().decode().strip()
+                print(f"  文件大小: {int(file_size) // 1024} KB")
+                
+                # 创建本地目录
+                os.makedirs(local_dir, exist_ok=True)
+                
+                # 下载文件
+                local_file = os.path.join(local_dir, f"{host}_{os.path.basename(remote_file)}")
+                
+                print(f"  下载到本地: {local_file}")
+                sftp = ssh.open_sftp()
+                sftp.get(remote_path, local_file)
+                sftp.close()
+                
+                local_files.append(local_file)
+                print(f"  下载完成")
             
             ssh.close()
-            
         except paramiko.AuthenticationException:
             print(f"认证失败: 无法连接到主机 {host}")
         except paramiko.SSHException as e:
@@ -273,55 +289,76 @@ class LocalLogCollector:
     
     def __init__(self):
         pass
-    
-    def collect_logs_from_directory(self, local_dir: str, file_pattern: str, 
-                                   trade_date: str) -> List[str]:
-        """
-        从本地目录收集日志文件
-        
-        Args:
-            local_dir: 本地目录路径
-            file_pattern: 文件模式
-            trade_date: 交易日
-            
-        Returns:
-            找到的本地文件路径列表
-        """
-        local_files = []
-        
+
+    def _decompress_gz(self, gz_path: str, temp_dir: str) -> Optional[str]:
+        """将 .log.gz 解压到 temp_dir，返回解压后的文件路径"""
         try:
-            # 构建文件路径模式
-            file_name = file_pattern.replace('YYYYMMDD', trade_date)
-            search_pattern = os.path.join(local_dir, file_name)
-            
-            print(f"搜索本地文件: {search_pattern}")
-            
-            # 使用glob查找文件
-            found_files = glob.glob(search_pattern)
-            
-            if not found_files:
-                # 尝试模糊匹配
-                print("尝试模糊匹配...")
-                fuzzy_pattern = os.path.join(local_dir, f"*{trade_date}*.log")
-                found_files = glob.glob(fuzzy_pattern)
-            
-            if not found_files:
-                print(f"警告: 在目录 {local_dir} 中未找到匹配 {file_name} 的文件")
-                return local_files
-            
-            for file_path in found_files:
-                if os.path.isfile(file_path):
-                    file_size = os.path.getsize(file_path)
-                    print(f"  找到文件: {file_path} ({file_size // 1024} KB)")
-                    local_files.append(file_path)
-                else:
-                    print(f"  跳过非文件: {file_path}")
-            
-            print(f"共找到 {len(local_files)} 个文件")
-            
+            os.makedirs(temp_dir, exist_ok=True)
+            base = os.path.basename(gz_path)
+            if base.lower().endswith('.gz'):
+                out_name = base[:-3]  # 去掉 .gz
+            else:
+                out_name = base + '.decompressed'
+            out_path = os.path.join(temp_dir, out_name)
+            with gzip.open(gz_path, 'rb') as f_in, open(out_path, 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            print(f"    解压 {gz_path} -> {out_path}")
+            return out_path
         except Exception as e:
-            print(f"搜索本地日志文件时出错: {e}")
-        
+            print(f"    解压失败 {gz_path}: {e}")
+            return None
+    
+    def collect_logs_from_directory(self, local_dir: str, file_pattern: str,
+                                    trade_date: Optional[str], temp_dir: Optional[str] = None) -> List[str]:
+        """
+        递归遍历目录，查找日志文件并对 .log.gz 解压。
+
+        Args:
+            local_dir: 起始目录
+            file_pattern: 文件名模式，YYYYMMDD 将被替换（如果提供）
+            trade_date: 交易日；为 None 时不按日期过滤，返回所有 `.log`/`.log.gz`
+            temp_dir: 解压目录（默认使用日志所在目录）
+
+        返回值为找到的文件路径列表，压缩包会返回解压后的路径。
+        """
+        local_files: List[str] = []
+        if not os.path.isdir(local_dir):
+            print(f"警告: 目录不存在 {local_dir}")
+            return local_files
+
+        expected_name = None
+        if file_pattern and trade_date:
+            expected_name = file_pattern.replace('YYYYMMDD', trade_date)
+
+        print(f"递归搜索本地目录: {local_dir}")
+        for root, dirs, files in os.walk(local_dir):
+            for fname in files:
+                full_path = os.path.join(root, fname)
+
+                if fname.lower().endswith('.log.gz'):
+                    target_dir = temp_dir or root
+                    decompressed = self._decompress_gz(full_path, target_dir)
+                    if decompressed:
+                        local_files.append(decompressed)
+                    continue
+
+                if expected_name:
+                    if fname == expected_name:
+                        print(f"  匹配到文件: {full_path}")
+                        local_files.append(full_path)
+                        continue
+                elif trade_date:
+                    if trade_date in fname and fname.lower().endswith('.log'):
+                        print(f"  包含交易日的日志: {full_path}")
+                        local_files.append(full_path)
+                        continue
+                else:
+                    if fname.lower().endswith('.log'):
+                        print(f"  添加日志文件: {full_path}")
+                        local_files.append(full_path)
+                        continue
+
+        print(f"共找到 {len(local_files)} 个日志文件（含解压后）")
         return local_files
 
 
@@ -568,27 +605,27 @@ def parse_arguments():
 
 示例:
   # 模式1: 从远程主机获取
-  python log_analyzer.py --hosts 192.168.1.101,192.168.1.102,192.168.1.103 \\
-                        --log-dir /var/log/settlement \\
+  python log_analyzer.py --hosts 192.168.1.101,192.168.1.102,192.168.1.103 \
+                        --log-dir /var/log/settlement \
                         --file-pattern settlement_YYYYMMDD.log
   
   # 模式2: 从本地目录获取
-  python log_analyzer.py --local-dir /data/logs/settlement \\
-                        --file-pattern settlement_YYYYMMDD.log \\
+  python log_analyzer.py --local-dir /data/logs/settlement \
+                        --file-pattern settlement_YYYYMMDD.log \
                         --date 20240115
   
   # 模式2: 指定单个本地文件
   python log_analyzer.py --local-file /data/logs/settlement_20240115.log
   
   # 混合模式: 同时从远程和本地获取
-  python log_analyzer.py --hosts 192.168.1.101 \\
-                        --log-dir /var/log/settlement \\
-                        --local-dir /data/backup_logs \\
+  python log_analyzer.py --hosts 192.168.1.101 \
+                        --log-dir /var/log/settlement \
+                        --local-dir /data/backup_logs \
                         --file-pattern settlement_YYYYMMDD.log
   
   # CSV格式输出
-  python log_analyzer.py --local-dir /data/logs/settlement \\
-                        --file-pattern settlement_YYYYMMDD.log \\
+  python log_analyzer.py --local-dir /data/logs/settlement \
+                        --file-pattern settlement_YYYYMMDD.log \
                         --csv-only
         '''
     )
@@ -610,7 +647,7 @@ def parse_arguments():
                        help='日志文件名模式，YYYYMMDD会被替换为实际日期')
     
     parser.add_argument('--date', 
-                       help='交易日 (格式: YYYYMMDD，默认为昨天)')
+                       help='交易日 (格式: YYYYMMDD，未指定则扫描所有日志)')
     
     # SSH认证参数
     ssh_group = parser.add_argument_group('SSH认证参数 (远程模式)')
@@ -684,44 +721,32 @@ def validate_arguments(args):
     return True
 
 
-def get_trade_date(date_str: Optional[str] = None) -> str:
+def get_trade_date(date_str: Optional[str] = None) -> Optional[str]:
     """
     获取交易日
-    
+
     Args:
-        date_str: 日期字符串 (YYYYMMDD)
-        
+        date_str: 日期字符串 (YYYYMMDD)。未提供时返回 None，
+                  此时工具不会按交易日过滤文件。
+
     Returns:
-        交易日字符串
+        交易日字符串或 None
     """
     if date_str:
         try:
-            # 验证日期格式
             datetime.strptime(date_str, '%Y%m%d')
             return date_str
         except ValueError:
             print(f"错误: 日期格式不正确 {date_str}，应该为 YYYYMMDD")
             sys.exit(1)
     else:
-        # 默认为昨天
-        yesterday = datetime.now() - timedelta(days=1)
-        return yesterday.strftime('%Y%m%d')
+        # 不自动取昨天，让调用方知道没有指定
+        return None
 
 
-def collect_logs(args, trade_date: str) -> List[str]:
-    """
-    收集日志文件
-    
-    Args:
-        args: 命令行参数
-        trade_date: 交易日
-        
-    Returns:
-        日志文件路径列表
-    """
+def collect_logs(args, trade_date: Optional[str]) -> List[str]:
     all_log_files = []
-    
-    # 远程模式
+
     if args.hosts and not args.no_remote:
         print(f"{'='*60}")
         print("远程模式: 从主机收集日志")
@@ -749,25 +774,20 @@ def collect_logs(args, trade_date: str) -> List[str]:
                 all_log_files.extend(remote_files)
         except ImportError as e:
             print(f"远程功能不可用: {e}")
-    
-    # 本地目录模式
+
     if args.local_dir and not args.no_local:
         print(f"\n{'='*60}")
         print("本地目录模式: 从本地目录搜索日志")
         print(f"{'='*60}")
-        
-        # 初始化本地收集器
         collector = LocalLogCollector()
-        
-        # 搜索本地文件
         local_files = collector.collect_logs_from_directory(
             local_dir=args.local_dir,
             file_pattern=args.file_pattern,
-            trade_date=trade_date
+            trade_date=trade_date,
+            temp_dir=args.temp_dir
         )
-        
         all_log_files.extend(local_files)
-    
+
     # 本地文件模式
     if args.local_file and not args.no_local:
         print(f"\n{'='*60}")
@@ -795,19 +815,18 @@ def main():
         sys.exit(1)
     
     # 获取交易日
-    trade_date = get_trade_date(args.date)
-    log_date = datetime.strptime(trade_date, '%Y%m%d').strftime('%Y-%m-%d')
-    
+    trade_date = get_trade_date(args.date)  # 可能为 None
+    log_date = None
+    if trade_date:
+        log_date = datetime.strptime(trade_date, '%Y%m%d').strftime('%Y-%m-%d')
+
     print(f"\n{'#'*70}")
     print(f"日志解析与报表生成工具")
     print(f"{'#'*70}")
-    print(f"交易日: {trade_date} ({log_date})")
-    if args.hosts and not args.no_remote:
-        print(f"远程主机: {args.hosts}")
-    if args.local_dir and not args.no_local:
-        print(f"本地目录: {args.local_dir}")
-    if args.local_file and not args.no_local:
-        print(f"本地文件: {', '.join(args.local_file)}")
+    if trade_date:
+        print(f"交易日: {trade_date} ({log_date})")
+    else:
+        print("交易日: 未指定（扫描所有符合条件的日志）")
     print(f"{'#'*70}\n")
     
     # 收集日志文件
@@ -892,7 +911,7 @@ def main():
         
         print(f"{'#'*70}")
     else:
-        print(f"\n错误: 无法生成报表文件")
+        print("\n错误: 无法生成报表文件")
         sys.exit(1)
     
     # 清理临时文件
